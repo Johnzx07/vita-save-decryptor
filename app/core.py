@@ -17,6 +17,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 from dataclasses import dataclass, field
@@ -190,21 +191,61 @@ def _find_inner_set(extract_dir: Path) -> Path | None:
     return None
 
 
+def _sfo_value(data: bytes, key_name: str) -> bytes | None:
+    """Return the raw value bytes of ``key_name`` from a PARAM.SFO image.
+
+    Layout (reverse-verified against the PCSG90096 fixture; all u32 LE):
+      0x00 magic 00 'P' 'S' 'F' | 0x04 version | 0x08 key_table_start |
+      0x0C data_table_start | 0x10 key_count, then key_count 16-byte records:
+        u16 key offset (into key table) | u8 format | u8 reserved |
+        u32 value length | u32 reserved | u32 value offset from data_table_start.
+    Returns None unless every structural check passes — callers must treat
+    None as "not parsable" and never guess from raw bytes.
+    """
+    if len(data) < 0x14 or data[:4] != b"\x00PSF":
+        return None
+    kt_off, dt_off, n_keys = struct.unpack_from("<III", data, 0x08)
+    if not 0 < n_keys <= 512:
+        return None
+    if 0x14 + n_keys * 16 > kt_off or not kt_off < dt_off <= len(data):
+        return None
+    for i in range(n_keys):
+        rec = 0x14 + i * 16
+        key_off, _fmt, _r1, vlen, _r2, voff = struct.unpack_from(
+            "<HBBIII", data, rec)
+        kstart = kt_off + key_off
+        zend = data.find(b"\x00", kstart, dt_off)
+        if zend == -1:
+            continue
+        if data[kstart:zend] != key_name.encode("ascii"):
+            continue
+        vstart = dt_off + voff
+        if vlen == 0 or vstart + vlen > len(data):
+            return None
+        return data[vstart:vstart + vlen]
+    return None
+
+
 def _extract_game_title(param_sfo: Path) -> str | None:
-    """Best-effort game title from decrypted param.sfo (TITLE field)."""
+    """Game/save title from decrypted param.sfo (TITLE field), or None.
+
+    Parses the SFO value table via :func:`_sfo_value`. Returns None when the
+    file is not a parsable SFO, TITLE is empty, or the value is not printable
+    text — callers then show the title ID instead. (The previous heuristic
+    read the bytes AFTER the 'TITLE' key name in the key table — i.e. the
+    NEXT key's name: it returned e.g. 'ZZZ' instead of the real title, and
+    None on the fixture only because TITLE happened to be the last key.)
+    """
     try:
         data = param_sfo.read_bytes()
     except OSError:
         return None
-    # SFO fields are NUL-terminated ASCII; grab printable runs and look for a
-    # plausible title near the 'TITLE' key. Simple heuristic, display-only.
-    m = re.search(rb"TITLE\x00", data)
-    if not m:
+    raw = _sfo_value(data, "TITLE")
+    if raw is None:
         return None
-    tail = data[m.end():m.end() + 256]
-    run = re.match(rb"[ -~]{3,80}?", tail)
-    if run and run.group(0).strip():
-        return run.group(0).decode("ascii", "replace").strip() or None
+    text = raw.split(b"\x00")[0].decode("utf-8", "replace").strip()
+    if text and text.isprintable():
+        return text
     return None
 
 
@@ -245,10 +286,15 @@ def decrypt_backup(user_path: Path | str, key: str, out_dir: Path | str,
     prog(2)
     p = _run(tools["psvimg_extract"], ["-K", key, psvimg, extract_dir],
              cwd=tools["psvimg_extract"].parent)
-    if p.returncode != 0:
+    # psvimg-extract exits 0 even on a wrong key: it prints "hash mismatch"
+    # to stderr and extracts nothing, so the exit code alone is not success.
+    produced = any(q.is_file() for q in extract_dir.rglob("*"))
+    if p.returncode != 0 or not produced:
+        detail = ((p.stderr or p.stdout).strip()[:500]
+                  or "the tool extracted no files")
         raise PipelineError(
             "CMA extraction failed (stage 1).\n\n"
-            f"{(p.stderr or p.stdout).strip()[:500]}\n\n"
+            f"{detail}\n\n"
             "Most common cause: wrong CMA key."
         )
 

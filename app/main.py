@@ -583,8 +583,14 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "No save selected",
                                 "Select your CMA backup folder first (step 1).")
             return
-        out_dir = Path(self.out_edit.text().strip() or "")
-        if not str(out_dir):
+        out_text = self.out_edit.text().strip()
+        if out_text:
+            out_dir = Path(out_text)
+        else:
+            # Path("") normalizes to Path(".") and str(".") is truthy, so the
+            # old `if not str(out_dir)` guard never fired: a cleared output
+            # field silently wrote decrypted_save into the app's working
+            # directory instead of the default "Decrypted Saves" folder.
             d = self._default_out_dir()
             if d is None:
                 return
@@ -781,12 +787,14 @@ def run_cli(argv: list[str]) -> int:
 def wants_cli(argv: list[str]) -> bool:
     """True when argv selects headless mode.
 
-    Accepts ``--decrypt PATH``, ``--decrypt=PATH`` and ``--version`` — the
-    ``=`` form is what Windows shortcuts / other programs commonly pass; with
-    an exact-match check it silently launched the GUI instead of decrypting.
+    Accepts ``--decrypt PATH``, ``--decrypt=PATH``, ``--version`` and the help
+    flags ``-h`` / ``--help`` — the ``=`` form is what Windows shortcuts /
+    other programs commonly pass; with an exact-match check it silently
+    launched the GUI instead of decrypting. Without the help flags here,
+    ``--help`` opened a GUI window instead of printing usage.
     """
     return any(a == "--decrypt" or a.startswith("--decrypt=") or a == "--version"
-               for a in argv)
+               or a in ("-h", "--help") for a in argv)
 
 
 def main() -> int:

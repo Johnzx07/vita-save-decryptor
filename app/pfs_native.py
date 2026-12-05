@@ -213,9 +213,21 @@ def _parse_icv_db(icv_dir: Path) -> dict[int, tuple[int, bytes]]:
             continue  # placeholder (file absent from the set)
         if data[:8] != ICVDB_MAGIC:
             continue
+        # Corruption guards (same class as the files.db truncation fix R6):
+        # a short record or a non-hex file name must raise a clear
+        # PfsNativeError, never a raw struct.error / ValueError.
+        if len(data) < 0x40:
+            raise PfsNativeError(
+                f"icv.db record is truncated: {p.name} ({len(data)} bytes, "
+                "expected at least 0x40). Re-export the CMA backup.")
+        try:
+            salt = int(p.name.split(".")[0], 16)
+        except ValueError:
+            raise PfsNativeError(
+                f"icv.db record has a non-hex file name: {p.name!r}. "
+                "The extracted set looks corrupt; re-export the CMA backup.")
         nsec = struct.unpack_from("<I", data, 0x28)[0]
         stored_icv = data[0x2C:0x40]
-        salt = int(p.name.split(".")[0], 16)
         meta[salt] = (nsec, stored_icv)
     return meta
 
